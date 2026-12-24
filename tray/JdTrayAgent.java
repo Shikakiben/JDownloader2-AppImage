@@ -1,0 +1,190 @@
+package jdtray;
+
+import java.awt.Dimension;
+import java.awt.EventQueue;
+import java.awt.SystemTray;
+import java.awt.TrayIcon;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
+import java.security.ProtectionDomain;
+
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+/**
+ * Java agent that suppresses JDownloader's legacy AWT/XEmbed tray icon while
+ * keeping JDownloader's TrayExtension logic (close-to-tray, minimize-to-tray,
+ * start minimized, ...) active. The visible tray is provided by jd-tray
+ * (StatusNotifierItem/AppIndicator) instead.
+ */
+public final class JdTrayAgent {
+    private static final TrayIcon[] FAKE_ICONS = new TrayIcon[1];
+    private static volatile boolean transformedTrayClass;
+    private static volatile boolean transformedJdGuiClass;
+
+    private JdTrayAgent() {
+    }
+
+    public static void premain(String args, Instrumentation inst) {
+        inst.addTransformer(new TrayTransformer(), false);
+
+        // Safety net: if JDownloader changes its class names/methods and the
+        // bytecode transformation above is not applied, remove any AWT tray
+        // icon that still gets registered.
+        Thread fallback = new Thread(JdTrayAgent::fallbackLoop, "jd-tray-block");
+        fallback.setDaemon(true);
+        fallback.start();
+    }
+
+    private static void fallbackLoop() {
+        try {
+            Thread.sleep(8000L);
+        } catch (InterruptedException e) {
+            return;
+        }
+        if (transformedTrayClass && transformedJdGuiClass) {
+            return;
+        }
+        for (;;) {
+            EventQueue.invokeLater(() -> {
+                try {
+                    if (SystemTray.isSupported()) {
+                        SystemTray tray = SystemTray.getSystemTray();
+                        for (TrayIcon icon : tray.getTrayIcons()) {
+                            tray.remove(icon);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+            try {
+                Thread.sleep(250L);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    // Called from transformed JDownloader bytecode.
+    public static SystemTray safeSystemTray() {
+        try {
+            return SystemTray.isSupported() ? SystemTray.getSystemTray() : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // Called from transformed JDownloader bytecode.
+    public static Dimension trayIconSize(SystemTray tray) {
+        try {
+            if (tray != null) {
+                return tray.getTrayIconSize();
+            }
+        } catch (Throwable ignored) {
+        }
+        return new Dimension(24, 24);
+    }
+
+    // Called from transformed JDownloader bytecode: the TrayIcon object is
+    // still created by JDownloader but never added to the native system tray.
+    public static void skipAdd(SystemTray tray, TrayIcon icon) {
+    }
+
+    // Called from transformed JDownloader bytecode.
+    public static boolean skipRemove(SystemTray tray, TrayIcon icon) {
+        return false;
+    }
+
+    // Called from transformed JDownloader bytecode: makes JDownloader believe
+    // its tray icon still exists so its restore loop does not restart it.
+    public static TrayIcon[] fakeTrayIcons(SystemTray tray) {
+        return FAKE_ICONS;
+    }
+
+    private static final class TrayTransformer implements ClassFileTransformer {
+        @Override
+        public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
+                ProtectionDomain protectionDomain, byte[] classfileBuffer) {
+            if (className == null) {
+                return null;
+            }
+            boolean isTrayClass = "org/jdownloader/gui/jdtrayicon/TrayExtension".equals(className)
+                    || className.startsWith("org/jdownloader/gui/jdtrayicon/TrayExtension$");
+            boolean isJdGuiClass = "jd/gui/swing/jdgui/JDGui".equals(className)
+                    || className.startsWith("jd/gui/swing/jdgui/JDGui$");
+            if (!isTrayClass && !isJdGuiClass) {
+                return null;
+            }
+            try {
+                ClassReader reader = new ClassReader(classfileBuffer);
+                ClassWriter writer = new ClassWriter(reader, 0);
+                ClassVisitor visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                            String signature, String[] exceptions) {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        return new MethodVisitor(Opcodes.ASM9, mv) {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String mname, String mdesc,
+                                    boolean isInterface) {
+                                if ("java/awt/SystemTray".equals(owner)) {
+                                    if ("isSupported".equals(mname) && "()Z".equals(mdesc)) {
+                                        super.visitInsn(Opcodes.ICONST_1);
+                                        return;
+                                    }
+                                    if ("getSystemTray".equals(mname)
+                                            && "()Ljava/awt/SystemTray;".equals(mdesc)) {
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "jdtray/JdTrayAgent",
+                                                "safeSystemTray", "()Ljava/awt/SystemTray;", false);
+                                        return;
+                                    }
+                                    if ("getTrayIconSize".equals(mname)
+                                            && "()Ljava/awt/Dimension;".equals(mdesc)) {
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "jdtray/JdTrayAgent",
+                                                "trayIconSize",
+                                                "(Ljava/awt/SystemTray;)Ljava/awt/Dimension;", false);
+                                        return;
+                                    }
+                                    if ("add".equals(mname) && "(Ljava/awt/TrayIcon;)V".equals(mdesc)) {
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "jdtray/JdTrayAgent",
+                                                "skipAdd",
+                                                "(Ljava/awt/SystemTray;Ljava/awt/TrayIcon;)V", false);
+                                        return;
+                                    }
+                                    if ("remove".equals(mname) && "(Ljava/awt/TrayIcon;)Z".equals(mdesc)) {
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "jdtray/JdTrayAgent",
+                                                "skipRemove",
+                                                "(Ljava/awt/SystemTray;Ljava/awt/TrayIcon;)Z", false);
+                                        return;
+                                    }
+                                    if ("getTrayIcons".equals(mname)
+                                            && "()[Ljava/awt/TrayIcon;".equals(mdesc)) {
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "jdtray/JdTrayAgent",
+                                                "fakeTrayIcons",
+                                                "(Ljava/awt/SystemTray;)[Ljava/awt/TrayIcon;", false);
+                                        return;
+                                    }
+                                }
+                                super.visitMethodInsn(opcode, owner, mname, mdesc, isInterface);
+                            }
+                        };
+                    }
+                };
+                reader.accept(visitor, 0);
+                byte[] result = writer.toByteArray();
+                if ("org/jdownloader/gui/jdtrayicon/TrayExtension".equals(className)) {
+                    transformedTrayClass = true;
+                } else if ("jd/gui/swing/jdgui/JDGui".equals(className)) {
+                    transformedJdGuiClass = true;
+                }
+                return result;
+            } catch (Throwable t) {
+                t.printStackTrace();
+                return null;
+            }
+        }
+    }
+}

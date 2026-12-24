@@ -1,45 +1,39 @@
 #!/bin/sh
 
 JDDIR="$HOME/.local/share/JDownloader2"
-LOGODIR="$JDDIR/themes/standard/org/jdownloader/images/logo"
+BIN_DIR="$(dirname "$0")"
+APPDIR="${APPDIR:-$(CDPATH= cd -- "$BIN_DIR/.." && pwd)}"
+HELPER="$APPDIR/bin/jd-tray"
+AGENT="$APPDIR/bin/jd-tray-agent.jar"
+JAVA_BIN="$(command -v java 2>/dev/null || echo java)"
 
 if [ ! -s "$JDDIR/JDownloader.jar" ]; then
     rm -rf "$JDDIR/JDownloader.jar" "$JDDIR/Core.jar" "$JDDIR/update" "$JDDIR/tmp" 2>/dev/null
     mkdir -p "$JDDIR"
-    install -m644 "$(dirname "$0")/JDownloader.jar" "$JDDIR/JDownloader.jar"
-
-	if pgrep -x gnome-shell >/dev/null 2>&1 || [ "${XDG_CURRENT_DESKTOP:-}" = "GNOME" ] || [ "${DESKTOP_SESSION:-}" = "gnome" ]; then
-
-	    # 1er lancement pour laisser JD créer son arborescence
-	    java -jar "$JDDIR/JDownloader.jar" "$@" &
-	    PID=$!
-
-	    # attendre max 5 min que le dossier/logo existe
-	    i=0
-	    while [ $i -lt 150 ]; do
-		if [ -d "$LOGODIR" ] && [ -f "$LOGODIR/jd_logo_128_128.png" ]; then
-		    break
-		fi
-		sleep 2
-		i=$((i+1))
-	    done
-
-	    # arrêter ce 1er run (sans tuer le script launcher)
-	    kill "$PID" 2>/dev/null || true
-	    pgrep -f "java .*${JDDIR}/JDownloader.jar" | xargs -r kill 2>/dev/null || true
-
-	    # attendre l'arrêt complet des process JD (max 20s)
-	    i=0
-	    while pgrep -f "java .*${JDDIR}/JDownloader.jar" >/dev/null 2>&1 && [ $i -lt 20 ]; do
-		sleep 1
-		i=$((i+1))
-	    done
-	fi
+    install -m644 "$BIN_DIR/JDownloader.jar" "$JDDIR/JDownloader.jar"
 fi
 
-# copie icone systray if gnome
-if pgrep -x gnome-shell >/dev/null 2>&1 || [ "${XDG_CURRENT_DESKTOP:-}" = "GNOME" ] || [ "${DESKTOP_SESSION:-}" = "gnome" ]; then
-    install -m644 "$(dirname "$0")/jd_logo_128_128.png" "$LOGODIR/jd_logo_128_128.png"
+mkdir -p "$JDDIR/cfg"
+
+# Enable JDownloader's local API (loopback only) so jd-tray can control it.
+PORT=3128
+if [ -x "$HELPER" ]; then
+    PORT="$("$HELPER" --prepare-config "$JDDIR/cfg" 2>/dev/null || echo 3128)"
 fi
 
-exec java -jar "$JDDIR/JDownloader.jar" "$@"
+# Start the StatusNotifierItem/AppIndicator tray helper (single instance).
+if [ -x "$HELPER" ]; then
+    "$HELPER" \
+        --icon "$APPDIR/.DirIcon" \
+        --port "$PORT" \
+        --java "$JAVA_BIN" \
+        --jar "$JDDIR/JDownloader.jar" \
+        --data-dir "$JDDIR" \
+        >/dev/null 2>&1 &
+fi
+
+if [ -r "$AGENT" ]; then
+    exec "$JAVA_BIN" -javaagent:"$AGENT" -jar "$JDDIR/JDownloader.jar" "$@"
+else
+    exec "$JAVA_BIN" -jar "$JDDIR/JDownloader.jar" "$@"
+fi
