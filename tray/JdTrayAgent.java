@@ -104,6 +104,76 @@ public final class JdTrayAgent {
         return FAKE_ICONS;
     }
 
+    // Called from transformed JDownloader bytecode (TrayConfigPanel): greys
+    // out the tray options that the external AppIndicator tray does not
+    // implement. onMinimizeAction TO_TRAY is also disabled because of the
+    // native minimize-to-tray bug on Linux (forced to TO_TASKBAR in config).
+    public static void disableUnsupportedOptions(Object panel) {
+        if (panel == null) {
+            return;
+        }
+        try {
+            java.lang.reflect.Field pairsField = null;
+            Class<?> cls = panel.getClass();
+            while (cls != null && pairsField == null) {
+                try {
+                    pairsField = cls.getDeclaredField("pairs");
+                } catch (NoSuchFieldException e) {
+                    cls = cls.getSuperclass();
+                }
+            }
+            if (pairsField == null) {
+                return;
+            }
+            pairsField.setAccessible(true);
+            Object value = pairsField.get(panel);
+            if (!(value instanceof java.util.List)) {
+                return;
+            }
+            java.util.List<?> pairs = (java.util.List<?>) value;
+            // Order of addPair() calls in TrayConfigPanel:
+            // 0 OnCloseAction, 1 OnMinimizeAction, 2 StartMinimized,
+            // 3 single click, 4 tooltip, 5 clipboard indicator,
+            // 6 hide if frame visible, 7 password protection.
+            boolean[] disabled = { false, true, false, true, false, true, true, true };
+            String tip = "Option non applicable avec la barre de notification AppIndicator";
+            for (int i = 0; i < pairs.size() && i < disabled.length; i++) {
+                if (!disabled[i]) {
+                    continue;
+                }
+                Object pair = pairs.get(i);
+                try {
+                    java.lang.reflect.Method setEnabled = pair.getClass().getMethod("setEnabled", boolean.class);
+                    setEnabled.invoke(pair, false);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    java.lang.reflect.Method setToolTip = pair.getClass().getMethod("setToolTipText", String.class);
+                    setToolTip.invoke(pair, tip);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    java.lang.reflect.Method getLabel = pair.getClass().getMethod("getLabel");
+                    Object label = getLabel.invoke(pair);
+                    if (label instanceof javax.swing.JComponent) {
+                        ((javax.swing.JComponent) label).setToolTipText(tip);
+                    }
+                } catch (Throwable ignored) {
+                }
+                try {
+                    java.lang.reflect.Method getComponent = pair.getClass().getMethod("getComponent");
+                    Object comp = getComponent.invoke(pair);
+                    if (comp instanceof javax.swing.JComponent) {
+                        ((javax.swing.JComponent) comp).setToolTipText(tip);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
     private static final class TrayTransformer implements ClassFileTransformer {
         @Override
         public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
@@ -115,7 +185,8 @@ public final class JdTrayAgent {
                     || className.startsWith("org/jdownloader/gui/jdtrayicon/TrayExtension$");
             boolean isJdGuiClass = "jd/gui/swing/jdgui/JDGui".equals(className)
                     || className.startsWith("jd/gui/swing/jdgui/JDGui$");
-            if (!isTrayClass && !isJdGuiClass) {
+            boolean isTrayPanelClass = "org/jdownloader/gui/jdtrayicon/TrayConfigPanel".equals(className);
+            if (!isTrayClass && !isJdGuiClass && !isTrayPanelClass) {
                 return null;
             }
             try {
@@ -126,6 +197,21 @@ public final class JdTrayAgent {
                     public MethodVisitor visitMethod(int access, String name, String descriptor,
                             String signature, String[] exceptions) {
                         MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        boolean isTrayPanelInit = "org/jdownloader/gui/jdtrayicon/TrayConfigPanel".equals(className)
+                                && "<init>".equals(name);
+                        if (isTrayPanelInit) {
+                            return new MethodVisitor(Opcodes.ASM9, mv) {
+                                @Override
+                                public void visitInsn(int opcode) {
+                                    if (opcode == Opcodes.RETURN) {
+                                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "jdtray/JdTrayAgent",
+                                                "disableUnsupportedOptions", "(Ljava/lang/Object;)V", false);
+                                    }
+                                    super.visitInsn(opcode);
+                                }
+                            };
+                        }
                         return new MethodVisitor(Opcodes.ASM9, mv) {
                             @Override
                             public void visitMethodInsn(int opcode, String owner, String mname, String mdesc,

@@ -384,6 +384,21 @@ static int prepare_config(const gchar *cfg_dir) {
     g_string_free(final, TRUE);
     g_free(json);
     g_free(cfg_path);
+
+    // The native minimize-to-tray path is broken on Linux (the window cannot
+    // be restored). Force the minimise action to the taskbar; the
+    // corresponding setting is greyed out in JDownloader's settings panel.
+    gchar *tray_cfg = g_build_filename(cfg_dir, "org.jdownloader.gui.jdtrayicon.TrayExtension.json", NULL);
+    gchar *tray_json = read_file_alloc(tray_cfg, NULL);
+    if (tray_json && strstr(tray_json, "\"onminimizeaction\"")) {
+        gchar *updated = json_set_literal_flat(tray_json, "onminimizeaction", "\"TO_TASKBAR\"");
+        if (updated) {
+            g_file_set_contents(tray_cfg, updated, -1, NULL);
+            g_free(updated);
+        }
+    }
+    g_free(tray_json);
+    g_free(tray_cfg);
     return 0;
 }
 
