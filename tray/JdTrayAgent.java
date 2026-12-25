@@ -135,7 +135,10 @@ public final class JdTrayAgent {
             // 0 OnCloseAction, 1 OnMinimizeAction, 2 StartMinimized,
             // 3 single click, 4 tooltip, 5 clipboard indicator,
             // 6 hide if frame visible, 7 password protection.
-            boolean[] disabled = { false, true, false, true, false, true, true, true };
+            // Single click is supported: jd-tray implements it on the SNI
+            // Activate event (double-click on GNOME, single-click on hosts
+            // that send Activate directly).
+            boolean[] disabled = { false, true, false, false, false, true, true, true };
             String tip = "Option non applicable avec la barre de notification AppIndicator";
             for (int i = 0; i < pairs.size() && i < disabled.length; i++) {
                 if (!disabled[i]) {

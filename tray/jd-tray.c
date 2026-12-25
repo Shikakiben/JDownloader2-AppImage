@@ -21,6 +21,9 @@
 #include <libdbusmenu-glib/menuitem.h>
 #include <libdbusmenu-gtk/menuitem.h>
 #include <libdbusmenu-gtk/parser.h>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -31,6 +34,8 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+#include "jd-tray-i18n.h"
 
 static int api_port = 3128;
 static gchar *icon_path = NULL;
@@ -76,6 +81,7 @@ static gint64 last_cfg_read_ms = 0;
 
 static gboolean apply_menu_icons(void);
 static gboolean jd_theme_icons_present(void);
+static void build_menu(void);
 
 typedef struct {
     gboolean online;
@@ -217,6 +223,183 @@ static gchar *json_get_string_dup(const gchar *json, const gchar *key, const gch
         p++;
     }
     return g_string_free(out, FALSE);
+}
+
+static const TrayI18nEntry *current_i18n = NULL;
+static const gchar *current_lang_code = "en";
+
+static const TrayI18nEntry *tray_i18n_lookup(const gchar *code) {
+    if (!code || !*code) {
+        return NULL;
+    }
+    for (guint i = 0; i < G_N_ELEMENTS(tray_i18n_entries); i++) {
+        if (g_ascii_strcasecmp(tray_i18n_entries[i].code, code) == 0) {
+            return &tray_i18n_entries[i];
+        }
+    }
+    return NULL;
+}
+
+static const TrayI18nEntry *tray_i18n_find_code(const gchar *code) {
+    if (!code || !*code) {
+        return NULL;
+    }
+    gchar *norm = g_ascii_strdown(code, -1);
+    for (gchar *p = norm; *p; p++) {
+        if (*p == '.' || *p == '@') {
+            *p = '\0';
+            break;
+        }
+        if (*p == '-') {
+            *p = '_';
+        }
+    }
+    const TrayI18nEntry *found = NULL;
+    if (g_str_has_prefix(norm, "zh")) {
+        if (strstr(norm, "hant") || strstr(norm, "tw") ||
+            strstr(norm, "hk") || strstr(norm, "mo")) {
+            found = tray_i18n_lookup("zh_tw");
+        } else {
+            found = tray_i18n_lookup("zh_cn");
+        }
+    } else if (g_str_has_prefix(norm, "sr")) {
+        if (strstr(norm, "latin") || strstr(norm, "latn")) {
+            found = tray_i18n_lookup("sr_latn");
+        } else {
+            found = tray_i18n_lookup("sr");
+        }
+    } else if (g_str_has_prefix(norm, "pt")) {
+        if (strstr(norm, "br")) {
+            found = tray_i18n_lookup("pt_br");
+        } else {
+            found = tray_i18n_lookup("pt");
+        }
+    }
+    if (!found) {
+        found = tray_i18n_lookup(norm);
+    }
+    if (!found) {
+        gchar *base = g_strdup(norm);
+        gchar *cut = strchr(base, '_');
+        if (cut) {
+            *cut = '\0';
+        }
+        found = tray_i18n_lookup(base);
+        g_free(base);
+    }
+    g_free(norm);
+    return found;
+}
+
+static gchar *read_desired_language(void) {
+    if (!data_dir) {
+        return NULL;
+    }
+    gchar *path = g_build_filename(data_dir, "cfg", "language.json", NULL);
+    gchar *contents = read_file_alloc(path, NULL);
+    g_free(path);
+    if (!contents) {
+        return NULL;
+    }
+    gchar *p = contents;
+    while (*p && g_ascii_isspace(*p)) {
+        p++;
+    }
+    gchar *res = NULL;
+    if (*p == '"') {
+        p++;
+        GString *out = g_string_new(NULL);
+        while (*p) {
+            if (*p == '"') {
+                break;
+            }
+            if (*p == '\\' && p[1]) {
+                p++;
+                switch (*p) {
+                case 'n':
+                    g_string_append_c(out, '\n');
+                    break;
+                case 'r':
+                    g_string_append_c(out, '\r');
+                    break;
+                case 't':
+                    g_string_append_c(out, '\t');
+                    break;
+                default:
+                    g_string_append_c(out, *p);
+                    break;
+                }
+                p++;
+                continue;
+            }
+            g_string_append_c(out, *p++);
+        }
+        res = g_string_free(out, FALSE);
+    } else if (*p == '{') {
+        res = json_get_string_dup(p, "value", NULL);
+        if (!res) {
+            res = json_get_string_dup(p, "language", NULL);
+        }
+        if (!res) {
+            res = json_get_string_dup(p, "lang", NULL);
+        }
+    } else {
+        const gchar *start = p;
+        while (*p && !g_ascii_isspace(*p) && *p != ',' && *p != '}') {
+            p++;
+        }
+        if (p > start) {
+            res = g_strndup(start, (gsize)(p - start));
+        }
+    }
+    g_free(contents);
+    return res;
+}
+
+static void i18n_init(void) {
+    current_i18n = NULL;
+    current_lang_code = "en";
+    gchar *desired = read_desired_language();
+    if (desired && *desired) {
+        const TrayI18nEntry *e = tray_i18n_find_code(desired);
+        if (e) {
+            current_i18n = e;
+            current_lang_code = e->code;
+        }
+    }
+    g_free(desired);
+    if (!current_i18n) {
+        const gchar * const *names = g_get_language_names();
+        for (int i = 0; names && names[i]; i++) {
+            const TrayI18nEntry *e = tray_i18n_find_code(names[i]);
+            if (e) {
+                current_i18n = e;
+                current_lang_code = e->code;
+                break;
+            }
+        }
+    }
+    if (!current_i18n) {
+        current_i18n = tray_i18n_lookup("en");
+        current_lang_code = "en";
+    }
+}
+
+static gboolean i18n_refresh(void) {
+    const TrayI18nEntry *old_table = current_i18n;
+    const gchar *old_code = current_lang_code;
+    i18n_init();
+    return old_table != current_i18n || g_strcmp0(old_code, current_lang_code) != 0;
+}
+
+static const gchar *tr(TrayStringId id) {
+    if ((int)id < 0 || id >= TR_COUNT) {
+        return "";
+    }
+    if (current_i18n && current_i18n->strings[id]) {
+        return current_i18n->strings[id];
+    }
+    return tray_i18n_en[id];
 }
 
 static gchar *json_set_literal_flat(const gchar *json_in, const gchar *key, const gchar *literal) {
@@ -685,67 +868,19 @@ static gboolean open_uri_idle(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
-static gchar *expand_home_path(const gchar *path) {
-    if (!path || !*path) {
-        return NULL;
-    }
-    if (path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
-        return g_build_filename(g_get_home_dir(), path[1] ? path + 2 : "", NULL);
-    }
-    return g_strdup(path);
-}
-
-/*
- * Find an existing directory to open. JDownloader's own "open download folder"
- * action walks up to the first existing parent; we first create the configured
- * folder if it is a plain path so clicking the entry opens the actual download
- * folder instead of silently failing when it does not exist yet.
- */
-static gchar *resolve_open_folder(const gchar *configured) {
-    gchar *path = expand_home_path(configured);
-    if (!path || !*path) {
-        g_free(path);
-        return NULL;
-    }
-    if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-        return path;
-    }
-    if (!strchr(path, '<') && !strchr(path, '>') && !g_file_test(path, G_FILE_TEST_EXISTS)) {
-        if (g_mkdir_with_parents(path, 0755) == 0) {
-            return path;
-        }
-    }
-    while (path && *path) {
-        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-            return path;
-        }
-        gchar *parent = g_path_get_dirname(path);
-        if (g_strcmp0(parent, path) == 0) {
-            g_free(parent);
-            break;
-        }
-        g_free(path);
-        path = parent;
-    }
-    g_free(path);
-    return NULL;
-}
-
 static gpointer open_folder_thread(gpointer user_data) {
     (void)user_data;
-    const gchar *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-    gchar *configured = config_get_string("defaultdownloadfolder", NULL);
-    gchar *folder = resolve_open_folder(configured);
+    gchar *folder = config_get_string("defaultdownloadfolder", NULL);
     if (!folder || !*folder) {
         g_free(folder);
-        folder = resolve_open_folder(dl && *dl ? dl : NULL);
+        const gchar *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        folder = g_strdup(dl && *dl ? dl : NULL);
     }
-    g_free(configured);
     if (!folder || !*folder) {
         g_free(folder);
-        folder = resolve_open_folder(g_get_home_dir());
+        folder = g_build_filename(g_get_home_dir(), "Downloads", NULL);
     }
-    gchar *uri = folder ? g_filename_to_uri(folder, NULL, NULL) : NULL;
+    gchar *uri = g_filename_to_uri(folder, NULL, NULL);
     if (uri) {
         g_idle_add(open_uri_idle, uri);
     }
@@ -864,25 +999,88 @@ static GtkWidget *add_submenu(GtkWidget *menu, const gchar *label, GtkWidget **o
 /* Menu icons (JDownloader theme PNGs, freedesktop icon names as fallback)    */
 /* ------------------------------------------------------------------------- */
 
+static GdkPixbuf *trim_pixbuf_transparent(GdkPixbuf *src) {
+    if (!src || !gdk_pixbuf_get_has_alpha(src)) {
+        return NULL;
+    }
+    int w = gdk_pixbuf_get_width(src);
+    int h = gdk_pixbuf_get_height(src);
+    int stride = gdk_pixbuf_get_rowstride(src);
+    int channels = gdk_pixbuf_get_n_channels(src);
+    const guchar *pixels = gdk_pixbuf_get_pixels(src);
+    int min_x = w, min_y = h, max_x = -1, max_y = -1;
+    for (int y = 0; y < h; y++) {
+        const guchar *row = pixels + (gsize)y * (gsize)stride;
+        for (int x = 0; x < w; x++) {
+            guchar a = row[(gsize)x * (gsize)channels + 3];
+            if (a > 8) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (max_x < min_x || max_y < min_y) {
+        return NULL;
+    }
+    if (min_x == 0 && min_y == 0 && max_x == w - 1 && max_y == h - 1) {
+        return NULL;
+    }
+    int bw = max_x - min_x + 1;
+    int bh = max_y - min_y + 1;
+    /* Keep a tiny transparent border so the glyph does not touch the edges. */
+    int pad = 1;
+    int x0 = MAX(0, min_x - pad);
+    int y0 = MAX(0, min_y - pad);
+    int x1 = MIN(w - 1, max_x + pad);
+    int y1 = MIN(h - 1, max_y + pad);
+    (void)bw;
+    (void)bh;
+    return gdk_pixbuf_new_subpixbuf(src, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+}
+
+/* Theme PNGs often have a lot of transparent padding (32x32 canvas with a
+ * ~20px glyph). Trim that padding and upscale the glyph so it fills the menu
+ * icon box and appears larger in panels that enforce a small fixed icon size
+ * (GNOME's AppIndicator extension uses icon-size: 1.091em). */
 static GdkPixbuf *load_theme_icon(const gchar *relpath) {
     if (!relpath || !*relpath) {
         return NULL;
     }
+    GdkPixbuf *pixbuf = NULL;
     if (icons_override_dir && *icons_override_dir) {
         gchar *path = g_build_filename(icons_override_dir, relpath, NULL);
-        GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file(path, NULL);
+        pixbuf = gdk_pixbuf_new_from_file(path, NULL);
         g_free(path);
-        if (pixbuf) {
-            return pixbuf;
-        }
     }
-    if (!theme_images_dir) {
+    if (!pixbuf && theme_images_dir) {
+        gchar *path = g_build_filename(theme_images_dir, relpath, NULL);
+        pixbuf = gdk_pixbuf_new_from_file(path, NULL);
+        g_free(path);
+    }
+    if (!pixbuf) {
         return NULL;
     }
-    gchar *path = g_build_filename(theme_images_dir, relpath, NULL);
-    GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file(path, NULL);
-    g_free(path);
-    return pixbuf;
+    GdkPixbuf *trimmed = trim_pixbuf_transparent(pixbuf);
+    if (!trimmed) {
+        return pixbuf;
+    }
+    int w = gdk_pixbuf_get_width(trimmed);
+    int h = gdk_pixbuf_get_height(trimmed);
+    int max_dim = w > h ? w : h;
+    int target = 32;
+    if (max_dim >= target) {
+        g_object_unref(pixbuf);
+        return trimmed;
+    }
+    double scale = (double)target / (double)max_dim;
+    int nw = (int)(w * scale + 0.5);
+    int nh = (int)(h * scale + 0.5);
+    GdkPixbuf *scaled = gdk_pixbuf_scale_simple(trimmed, nw, nh, GDK_INTERP_BILINEAR);
+    g_object_unref(trimmed);
+    g_object_unref(pixbuf);
+    return scaled;
 }
 
 static gboolean jd_theme_icons_present(void) {
@@ -961,12 +1159,12 @@ static void on_chunks_dialog(GtkMenuItem *item, gpointer data) {
     (void)data;
     gint64 cur = config_get_int64("maxchunksperfile", 1);
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
-            "JDownloader 2 — Connexions par fichier", NULL,
+            tr(TR_CHUNKS_TITLE), NULL,
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-            "_Annuler", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
+            tr(TR_CANCEL), GTK_RESPONSE_CANCEL, tr(TR_OK), GTK_RESPONSE_OK, NULL);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
-    GtkWidget *label = gtk_label_new("Nombre maximum de connexions par fichier :");
+    GtkWidget *label = gtk_label_new(tr(TR_CHUNKS_LABEL));
     gtk_widget_set_halign(label, GTK_ALIGN_START);
     GtkWidget *spin = gtk_spin_button_new_with_range(1, 20, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), cur > 0 ? (gdouble)cur : 1.0);
@@ -985,12 +1183,12 @@ static void on_parallel_dialog(GtkMenuItem *item, gpointer data) {
     (void)data;
     gint64 cur = config_get_int64("maxsimultanedownloads", 3);
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
-            "JDownloader 2 — Téléchargements parallèles", NULL,
+            tr(TR_PARALLEL_TITLE), NULL,
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-            "_Annuler", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
+            tr(TR_CANCEL), GTK_RESPONSE_CANCEL, tr(TR_OK), GTK_RESPONSE_OK, NULL);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
-    GtkWidget *label = gtk_label_new("Nombre maximum de téléchargements simultanés :");
+    GtkWidget *label = gtk_label_new(tr(TR_PARALLEL_LABEL));
     gtk_widget_set_halign(label, GTK_ALIGN_START);
     GtkWidget *spin = gtk_spin_button_new_with_range(1, 20, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), cur > 0 ? (gdouble)cur : 3.0);
@@ -1010,14 +1208,14 @@ static void on_per_host_dialog(GtkMenuItem *item, gpointer data) {
     gboolean enabled = config_get_bool("maxdownloadsperhostenabled", FALSE);
     gint64 cur = config_get_int64("maxsimultanedownloadsperhost", 1);
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
-            "JDownloader 2 — Téléchargements par hôte", NULL,
+            tr(TR_PER_HOST_TITLE), NULL,
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-            "_Annuler", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
+            tr(TR_CANCEL), GTK_RESPONSE_CANCEL, tr(TR_OK), GTK_RESPONSE_OK, NULL);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
-    GtkWidget *check = gtk_check_button_new_with_label("Activer la limite de téléchargements par hôte");
+    GtkWidget *check = gtk_check_button_new_with_label(tr(TR_PER_HOST_CHECK));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(check), enabled);
-    GtkWidget *label = gtk_label_new("Nombre maximum de téléchargements par hôte :");
+    GtkWidget *label = gtk_label_new(tr(TR_PER_HOST_LABEL));
     gtk_widget_set_halign(label, GTK_ALIGN_START);
     GtkWidget *spin = gtk_spin_button_new_with_range(1, 20, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), cur > 0 ? (gdouble)cur : 1.0);
@@ -1043,12 +1241,12 @@ static void on_speed_limit_dialog(GtkMenuItem *item, gpointer data) {
         kib = 50;
     }
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
-            "JDownloader 2 — Limite de vitesse", NULL,
+            tr(TR_SPEED_TITLE), NULL,
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-            "_Annuler", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
+            tr(TR_CANCEL), GTK_RESPONSE_CANCEL, tr(TR_OK), GTK_RESPONSE_OK, NULL);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
-    GtkWidget *label = gtk_label_new("Limite de vitesse (Ko/s) :");
+    GtkWidget *label = gtk_label_new(tr(TR_SPEED_LABEL));
     gtk_widget_set_halign(label, GTK_ALIGN_START);
     GtkWidget *spin = gtk_spin_button_new_with_range(1, 100000, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), (gdouble)kib);
@@ -1062,12 +1260,134 @@ static void on_speed_limit_dialog(GtkMenuItem *item, gpointer data) {
     gtk_widget_destroy(dialog);
 }
 
+static gboolean jd_window_visible(void) {
+    if (!data_dir) {
+        return FALSE;
+    }
+    gchar *pid_path = g_build_filename(data_dir, "JDownloader.pid", NULL);
+    gchar *contents = read_file_alloc(pid_path, NULL);
+    g_free(pid_path);
+    if (!contents) {
+        return FALSE;
+    }
+    gchar *end = NULL;
+    long jd_pid = strtol(contents, &end, 10);
+    gboolean valid_pid = end != contents && jd_pid > 1;
+    g_free(contents);
+    if (!valid_pid) {
+        return FALSE;
+    }
+
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) {
+        return FALSE;
+    }
+    gboolean visible = FALSE;
+    Window root = DefaultRootWindow(dpy);
+    Atom atom_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", True);
+    Atom atom_wm_pid = XInternAtom(dpy, "_NET_WM_PID", True);
+    Atom atom_wm_state = XInternAtom(dpy, "WM_STATE", True);
+    Atom atom_net_wm_state = XInternAtom(dpy, "_NET_WM_STATE", True);
+    Atom atom_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", True);
+
+    Atom actual_type;
+    int actual_format;
+    unsigned long nitems;
+    unsigned long bytes_after;
+    unsigned char *data = NULL;
+    if (atom_client_list != None &&
+        XGetWindowProperty(dpy, root, atom_client_list, 0, 4096, False, XA_WINDOW,
+                &actual_type, &actual_format, &nitems, &bytes_after, &data) == Success &&
+        data) {
+        Window *windows = (Window *)data;
+        for (unsigned long i = 0; i < nitems && !visible; i++) {
+            Window win = windows[i];
+            Atom type;
+            int format;
+            unsigned long n;
+            unsigned long after;
+            unsigned char *prop = NULL;
+            long win_pid = -1;
+            if (atom_wm_pid != None &&
+                XGetWindowProperty(dpy, win, atom_wm_pid, 0, 1, False, XA_CARDINAL,
+                        &type, &format, &n, &after, &prop) == Success && prop) {
+                if (n >= 1 && format == 32) {
+                    win_pid = (long)*(unsigned long *)prop;
+                }
+                XFree(prop);
+                prop = NULL;
+            }
+            if (win_pid != jd_pid) {
+                continue;
+            }
+            XWindowAttributes attr;
+            if (!XGetWindowAttributes(dpy, win, &attr) || attr.map_state != IsViewable) {
+                continue;
+            }
+            gboolean hidden = FALSE;
+            if (atom_wm_state != None &&
+                XGetWindowProperty(dpy, win, atom_wm_state, 0, 2, False, AnyPropertyType,
+                        &type, &format, &n, &after, &prop) == Success && prop) {
+                if (n >= 1 && format == 32) {
+                    long state = (long)*(unsigned long *)prop;
+                    if (state != NormalState) {
+                        hidden = TRUE;
+                    }
+                }
+                XFree(prop);
+                prop = NULL;
+            }
+            if (!hidden && atom_net_wm_state != None && atom_hidden != None &&
+                XGetWindowProperty(dpy, win, atom_net_wm_state, 0, 64, False, XA_ATOM,
+                        &type, &format, &n, &after, &prop) == Success && prop) {
+                if (format == 32) {
+                    Atom *atoms = (Atom *)prop;
+                    for (unsigned long j = 0; j < n; j++) {
+                        if (atoms[j] == atom_hidden) {
+                            hidden = TRUE;
+                            break;
+                        }
+                    }
+                }
+                XFree(prop);
+            }
+            if (!hidden) {
+                visible = TRUE;
+            }
+        }
+        XFree(data);
+    }
+    XCloseDisplay(dpy);
+    return visible;
+}
+
+static gboolean tray_single_click_enabled(void) {
+    if (!tray_cfg_path) {
+        return FALSE;
+    }
+    gchar *contents = read_file_alloc(tray_cfg_path, NULL);
+    if (!contents) {
+        return FALSE;
+    }
+    gboolean enabled = json_get_bool(contents, "tooglewindowstatuswithsingleclickenabled", FALSE);
+    g_free(contents);
+    return enabled;
+}
+
 static void on_indicator_activate(AppIndicator *ind, gint x, gint y, gpointer data) {
     (void)ind;
     (void)x;
     (void)y;
     (void)data;
-    spawn_jd_command("--focus");
+    if (tray_single_click_enabled()) {
+        if (jd_window_visible()) {
+            spawn_jd_command("--minimize");
+        } else {
+            spawn_jd_command("--focus");
+        }
+    } else {
+        spawn_jd_command("--focus");
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1097,28 +1417,33 @@ static void format_size(gint64 bytes, gchar *buf, gsize buflen) {
     if (bytes < 0) {
         bytes = 0;
     }
+    gboolean french = g_strcmp0(current_lang_code, "fr") == 0;
     if (bytes >= 1024LL * 1024 * 1024) {
-        g_snprintf(buf, buflen, "%.2f Go", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+        g_snprintf(buf, buflen, "%.2f %s", (double)bytes / (1024.0 * 1024.0 * 1024.0),
+                french ? "Go" : "GB");
     } else if (bytes >= 1024LL * 1024) {
-        g_snprintf(buf, buflen, "%.2f Mo", (double)bytes / (1024.0 * 1024.0));
+        g_snprintf(buf, buflen, "%.2f %s", (double)bytes / (1024.0 * 1024.0),
+                french ? "Mo" : "MB");
     } else if (bytes >= 1024LL) {
-        g_snprintf(buf, buflen, "%.1f Ko", (double)bytes / 1024.0);
+        g_snprintf(buf, buflen, "%.1f %s", (double)bytes / 1024.0,
+                french ? "Ko" : "KB");
     } else {
-        g_snprintf(buf, buflen, "%" G_GINT64_FORMAT " o", bytes);
+        g_snprintf(buf, buflen, "%" G_GINT64_FORMAT " %s", bytes,
+                french ? "o" : "B");
     }
 }
 
 static gchar *make_status_text(const ApiStatus *s) {
     if (!s->online) {
-        return g_strdup("JDownloader : en attente…");
+        return g_strdup(tr(TR_WAITING));
     }
     GString *out = g_string_new(NULL);
     if (s->pause) {
-        g_string_append(out, "En pause");
+        g_string_append(out, tr(TR_PAUSED));
     } else if (s->running || s->speed > 0) {
         gchar sp[64];
         format_size(s->speed, sp, sizeof(sp));
-        g_string_append_printf(out, "Téléchargement — %s/s", sp);
+        g_string_append_printf(out, tr(TR_DOWNLOADING_FMT), sp);
         if (s->download_complete > 0) {
             double pct = (double)s->download_current * 100.0 / (double)s->download_complete;
             if (pct < 0) {
@@ -1130,12 +1455,12 @@ static gchar *make_status_text(const ApiStatus *s) {
             g_string_append_printf(out, " — %.0f %%", pct);
         }
     } else {
-        g_string_append(out, "Inactif");
+        g_string_append(out, tr(TR_INACTIVE));
     }
     if (s->limit) {
         gchar ls[64];
         format_size(s->limitspeed, ls, sizeof(ls));
-        g_string_append_printf(out, " — limite %s/s", ls);
+        g_string_append_printf(out, tr(TR_LIMIT_SUFFIX_FMT), ls);
     }
     return g_string_free(out, FALSE);
 }
@@ -1179,7 +1504,7 @@ static gboolean ui_tick(gpointer data) {
         set_item_visible(item_pause, st.running || st.pause);
         if (item_pause) {
             gtk_menu_item_set_label(GTK_MENU_ITEM(item_pause),
-                    st.pause ? "Reprendre les téléchargements" : "Pause des téléchargements");
+                    st.pause ? tr(TR_RESUME) : tr(TR_PAUSE));
         }
         if (st.pause != ui_pause_state) {
             ui_pause_state = st.pause;
@@ -1193,8 +1518,8 @@ static gboolean ui_tick(gpointer data) {
             gchar ls[64];
             format_size(st.limit ? st.limitspeed : 0, ls, sizeof(ls));
             gchar *label = st.limit
-                    ? g_strdup_printf("Limite de vitesse (%s/s)", ls)
-                    : g_strdup("Limite de vitesse");
+                    ? g_strdup_printf(tr(TR_SPEED_LIMIT_FMT), ls)
+                    : g_strdup(tr(TR_SPEED_LIMIT));
             gtk_menu_item_set_label(GTK_MENU_ITEM(item_speed_limit), label);
             g_free(label);
         }
@@ -1207,6 +1532,9 @@ static gboolean ui_tick(gpointer data) {
     gint64 now_ms = g_get_monotonic_time() / 1000;
     if (now_ms - last_cfg_read_ms > 2000) {
         last_cfg_read_ms = now_ms;
+        if (i18n_refresh()) {
+            build_menu();
+        }
         if (jd_theme_icons_present() && apply_menu_icons()) {
             menu_icons_ready = TRUE;
         } else if (!menu_icons_ready) {
@@ -1366,44 +1694,45 @@ static gpointer poll_thread(gpointer user_data) {
 static void build_menu(void) {
     GtkWidget *menu = gtk_menu_new();
 
-    item_status = add_item(menu, "JDownloader : démarrage…", NULL, NULL);
+    item_status = add_item(menu, tr(TR_STARTUP), NULL, NULL);
     gtk_widget_set_sensitive(item_status, FALSE);
     add_separator(menu);
 
-    item_show = add_item(menu, "Afficher JDownloader", G_CALLBACK(on_show_window), NULL);
-    item_hide = add_item(menu, "Masquer dans la zone de notification", G_CALLBACK(on_hide_window), NULL);
+    item_show = add_item(menu, tr(TR_SHOW), G_CALLBACK(on_show_window), NULL);
+    item_hide = add_item(menu, tr(TR_HIDE), G_CALLBACK(on_hide_window), NULL);
     add_separator(menu);
 
-    item_start = add_item(menu, "Démarrer les téléchargements", G_CALLBACK(on_start_downloads), NULL);
-    item_stop = add_item(menu, "Arrêter les téléchargements", G_CALLBACK(on_stop_downloads), NULL);
-    item_pause = add_item(menu, "Pause des téléchargements", G_CALLBACK(on_pause_downloads), NULL);
-    item_update = add_item(menu, "Vérifier les mises à jour", G_CALLBACK(on_update), NULL);
-    item_reconnect = add_item(menu, "Reconnecter maintenant", G_CALLBACK(on_reconnect), NULL);
-    item_open_folder = add_item(menu, "Ouvrir le dossier de téléchargement",
+    item_start = add_item(menu, tr(TR_START), G_CALLBACK(on_start_downloads), NULL);
+    item_stop = add_item(menu, tr(TR_STOP), G_CALLBACK(on_stop_downloads), NULL);
+    item_pause = add_item(menu, tr(TR_PAUSE), G_CALLBACK(on_pause_downloads), NULL);
+    item_update = add_item(menu, tr(TR_UPDATE), G_CALLBACK(on_update), NULL);
+    item_reconnect = add_item(menu, tr(TR_RECONNECT), G_CALLBACK(on_reconnect), NULL);
+    item_open_folder = add_item(menu, tr(TR_OPEN_FOLDER),
             G_CALLBACK(on_open_folder), NULL);
     add_separator(menu);
 
-    item_premium = add_check_item(menu, "Premium activé", "premium");
-    item_clipboard = add_check_item(menu, "Surveillance du presse-papiers", "clipboard");
-    item_auto_reconnect = add_check_item(menu, "Reconnexion automatique", "reconnect");
-    item_speed_limit = add_check_item(menu, "Limite de vitesse", "speedlimit");
+    item_premium = add_check_item(menu, tr(TR_PREMIUM), "premium");
+    item_clipboard = add_check_item(menu, tr(TR_CLIPBOARD), "clipboard");
+    item_auto_reconnect = add_check_item(menu, tr(TR_AUTO_RECONNECT), "reconnect");
+    item_speed_limit = add_check_item(menu, tr(TR_SPEED_LIMIT), "speedlimit");
     add_separator(menu);
 
-    GtkWidget *settings = add_submenu(menu, "Réglages", &item_settings);
-    item_chunks = add_item(settings, "Connexions par fichier…",
+    GtkWidget *settings = add_submenu(menu, tr(TR_SETTINGS), &item_settings);
+    item_chunks = add_item(settings, tr(TR_CHUNKS_MENU),
             G_CALLBACK(on_chunks_dialog), NULL);
-    item_parallel = add_item(settings, "Téléchargements simultanés…",
+    item_parallel = add_item(settings, tr(TR_PARALLEL_MENU),
             G_CALLBACK(on_parallel_dialog), NULL);
-    item_per_host = add_item(settings, "Téléchargements par hôte…",
+    item_per_host = add_item(settings, tr(TR_PER_HOST_MENU),
             G_CALLBACK(on_per_host_dialog), NULL);
-    item_speed_value = add_item(settings, "Limite de vitesse (Ko/s)…",
+    item_speed_value = add_item(settings, tr(TR_SPEED_VALUE_MENU),
             G_CALLBACK(on_speed_limit_dialog), NULL);
     add_separator(menu);
 
-    item_exit = add_item(menu, "Quitter JDownloader", G_CALLBACK(on_exit_click), NULL);
+    item_exit = add_item(menu, tr(TR_EXIT), G_CALLBACK(on_exit_click), NULL);
 
     gtk_widget_show_all(menu);
     app_indicator_set_menu(indicator, GTK_MENU(menu));
+    app_indicator_set_secondary_activate_target(indicator, item_show);
     menu_icons_ready = apply_menu_icons();
 }
 
@@ -1493,6 +1822,7 @@ int main(int argc, char **argv) {
         theme_images_dir = g_build_filename(data_dir, "themes", "standard",
                 "org", "jdownloader", "images", NULL);
     }
+    i18n_init();
 
     g_mutex_init(&g_status_lock);
     g_status.online = FALSE;
@@ -1513,10 +1843,9 @@ int main(int argc, char **argv) {
     app_indicator_set_title(indicator, "JDownloader 2");
     app_indicator_set_icon_full(indicator, icon_path, "JDownloader 2");
     app_indicator_set_tooltip_title(indicator, "JDownloader 2");
-    app_indicator_set_tooltip_body(indicator, "JDownloader : démarrage…");
+    app_indicator_set_tooltip_body(indicator, tr(TR_STARTUP));
     app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
     build_menu();
-    app_indicator_set_secondary_activate_target(indicator, item_show);
     g_signal_connect(indicator, "activate", G_CALLBACK(on_indicator_activate), NULL);
 
     main_loop = g_main_loop_new(NULL, FALSE);
