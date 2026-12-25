@@ -18,6 +18,9 @@
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <libayatana-appindicator/app-indicator.h>
+#include <libdbusmenu-glib/menuitem.h>
+#include <libdbusmenu-gtk/menuitem.h>
+#include <libdbusmenu-gtk/parser.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -36,6 +39,8 @@ static gchar *jar_path = NULL;
 static gchar *data_dir = NULL;
 static gchar *lock_path = NULL;
 static gchar *tray_cfg_path = NULL;
+static gchar *theme_images_dir = NULL;
+static gchar *icons_override_dir = NULL;
 static int lock_fd = -1;
 
 static AppIndicator *indicator = NULL;
@@ -60,11 +65,17 @@ static GtkWidget *item_chunks = NULL;
 static GtkWidget *item_parallel = NULL;
 static GtkWidget *item_per_host = NULL;
 static GtkWidget *item_speed_value = NULL;
+static GtkWidget *item_settings = NULL;
 static GtkWidget *item_exit = NULL;
 
 static gboolean updating_ui = FALSE;
+static gboolean menu_icons_ready = FALSE;
+static gboolean ui_pause_state = FALSE;
 static gchar *last_tooltip_body = NULL;
 static gint64 last_cfg_read_ms = 0;
+
+static gboolean apply_menu_icons(void);
+static gboolean jd_theme_icons_present(void);
 
 typedef struct {
     gboolean online;
@@ -674,19 +685,67 @@ static gboolean open_uri_idle(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
+static gchar *expand_home_path(const gchar *path) {
+    if (!path || !*path) {
+        return NULL;
+    }
+    if (path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
+        return g_build_filename(g_get_home_dir(), path[1] ? path + 2 : "", NULL);
+    }
+    return g_strdup(path);
+}
+
+/*
+ * Find an existing directory to open. JDownloader's own "open download folder"
+ * action walks up to the first existing parent; we first create the configured
+ * folder if it is a plain path so clicking the entry opens the actual download
+ * folder instead of silently failing when it does not exist yet.
+ */
+static gchar *resolve_open_folder(const gchar *configured) {
+    gchar *path = expand_home_path(configured);
+    if (!path || !*path) {
+        g_free(path);
+        return NULL;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        return path;
+    }
+    if (!strchr(path, '<') && !strchr(path, '>') && !g_file_test(path, G_FILE_TEST_EXISTS)) {
+        if (g_mkdir_with_parents(path, 0755) == 0) {
+            return path;
+        }
+    }
+    while (path && *path) {
+        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+            return path;
+        }
+        gchar *parent = g_path_get_dirname(path);
+        if (g_strcmp0(parent, path) == 0) {
+            g_free(parent);
+            break;
+        }
+        g_free(path);
+        path = parent;
+    }
+    g_free(path);
+    return NULL;
+}
+
 static gpointer open_folder_thread(gpointer user_data) {
     (void)user_data;
-    gchar *folder = config_get_string("defaultdownloadfolder", NULL);
+    const gchar *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    gchar *configured = config_get_string("defaultdownloadfolder", NULL);
+    gchar *folder = resolve_open_folder(configured);
     if (!folder || !*folder) {
         g_free(folder);
-        const gchar *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-        folder = g_strdup(dl && *dl ? dl : NULL);
+        folder = resolve_open_folder(dl && *dl ? dl : NULL);
     }
+    g_free(configured);
     if (!folder || !*folder) {
         g_free(folder);
-        folder = g_build_filename(g_get_home_dir(), "Downloads", NULL);
+        folder = resolve_open_folder(g_get_home_dir());
     }
-    gchar *uri = g_filename_to_uri(folder, NULL, NULL);
+    gchar *uri = folder ? g_filename_to_uri(folder, NULL, NULL) : NULL;
     if (uri) {
         g_idle_add(open_uri_idle, uri);
     }
@@ -790,12 +849,111 @@ static GtkWidget *add_separator(GtkWidget *menu) {
     return sep;
 }
 
-static GtkWidget *add_submenu(GtkWidget *menu, const gchar *label) {
+static GtkWidget *add_submenu(GtkWidget *menu, const gchar *label, GtkWidget **owner) {
     GtkWidget *item = gtk_menu_item_new_with_label(label);
+    if (owner) {
+        *owner = item;
+    }
     GtkWidget *submenu = gtk_menu_new();
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), submenu);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
     return submenu;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Menu icons (JDownloader theme PNGs, freedesktop icon names as fallback)    */
+/* ------------------------------------------------------------------------- */
+
+static GdkPixbuf *load_theme_icon(const gchar *relpath) {
+    if (!relpath || !*relpath) {
+        return NULL;
+    }
+    if (icons_override_dir && *icons_override_dir) {
+        gchar *path = g_build_filename(icons_override_dir, relpath, NULL);
+        GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file(path, NULL);
+        g_free(path);
+        if (pixbuf) {
+            return pixbuf;
+        }
+    }
+    if (!theme_images_dir) {
+        return NULL;
+    }
+    gchar *path = g_build_filename(theme_images_dir, relpath, NULL);
+    GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file(path, NULL);
+    g_free(path);
+    return pixbuf;
+}
+
+static gboolean jd_theme_icons_present(void) {
+    if (icons_override_dir && *icons_override_dir) {
+        GdkPixbuf *pixbuf = load_theme_icon("media-playback-start.png");
+        if (pixbuf) {
+            g_object_unref(pixbuf);
+            return TRUE;
+        }
+    }
+    if (!theme_images_dir) {
+        return FALSE;
+    }
+    GdkPixbuf *pixbuf = load_theme_icon("media-playback-start.png");
+    if (!pixbuf) {
+        return FALSE;
+    }
+    g_object_unref(pixbuf);
+    return TRUE;
+}
+
+static gboolean set_item_icon(GtkWidget *item, const gchar *jd_relpath,
+        const gchar *fallback_icon_name) {
+    if (!item) {
+        return TRUE;
+    }
+    DbusmenuMenuitem *mi = dbusmenu_gtk_parse_get_cached_item(item);
+    if (!mi) {
+        return FALSE;
+    }
+    GdkPixbuf *pixbuf = load_theme_icon(jd_relpath);
+    if (pixbuf) {
+        dbusmenu_menuitem_property_remove(mi, "icon-name");
+        dbusmenu_menuitem_property_set_image(mi, "icon-data", pixbuf);
+        g_object_unref(pixbuf);
+    } else if (fallback_icon_name && *fallback_icon_name) {
+        dbusmenu_menuitem_property_remove(mi, "icon-data");
+        dbusmenu_menuitem_property_set(mi, "icon-name", fallback_icon_name);
+    }
+    return TRUE;
+}
+
+static void update_pause_icon(void) {
+    set_item_icon(item_pause,
+            ui_pause_state ? "media-playback-start.png" : "media-playback-pause.png",
+            ui_pause_state ? "media-playback-start-symbolic" : "media-playback-pause-symbolic");
+}
+
+static gboolean apply_menu_icons(void) {
+    gboolean ok = TRUE;
+    ok = set_item_icon(item_show, "logo/jd_logo_64_64.png", "view-restore-symbolic") && ok;
+    ok = set_item_icon(item_hide, NULL, "window-minimize-symbolic") && ok;
+    ok = set_item_icon(item_start, "media-playback-start.png", "media-playback-start-symbolic") && ok;
+    ok = set_item_icon(item_stop, "media-playback-stop.png", "media-playback-stop-symbolic") && ok;
+    ok = set_item_icon(item_pause,
+            ui_pause_state ? "media-playback-start.png" : "media-playback-pause.png",
+            ui_pause_state ? "media-playback-start-symbolic" : "media-playback-pause-symbolic") && ok;
+    ok = set_item_icon(item_update, "update.png", "software-update-available-symbolic") && ok;
+    ok = set_item_icon(item_reconnect, "reconnect.png", "view-refresh-symbolic") && ok;
+    ok = set_item_icon(item_open_folder, "folder_open.png", "folder-open-symbolic") && ok;
+    ok = set_item_icon(item_premium, "premium.png", "starred-symbolic") && ok;
+    ok = set_item_icon(item_clipboard, "clipboard.png", "edit-paste-symbolic") && ok;
+    ok = set_item_icon(item_auto_reconnect, "auto-reconnect.png", "view-refresh-symbolic") && ok;
+    ok = set_item_icon(item_speed_limit, "speed.png", "preferences-system-time-symbolic") && ok;
+    ok = set_item_icon(item_settings, "settings.png", "preferences-system-symbolic") && ok;
+    ok = set_item_icon(item_chunks, "chunks.png", "network-transmit-receive-symbolic") && ok;
+    ok = set_item_icon(item_parallel, "paralell.png", "view-grid-symbolic") && ok;
+    ok = set_item_icon(item_per_host, "batch.png", "network-server-symbolic") && ok;
+    ok = set_item_icon(item_speed_value, "speed.png", "preferences-system-time-symbolic") && ok;
+    ok = set_item_icon(item_exit, "exit.png", "application-exit-symbolic") && ok;
+    return ok;
 }
 
 static void on_chunks_dialog(GtkMenuItem *item, gpointer data) {
@@ -1023,6 +1181,10 @@ static gboolean ui_tick(gpointer data) {
             gtk_menu_item_set_label(GTK_MENU_ITEM(item_pause),
                     st.pause ? "Reprendre les téléchargements" : "Pause des téléchargements");
         }
+        if (st.pause != ui_pause_state) {
+            ui_pause_state = st.pause;
+            update_pause_icon();
+        }
         set_check_active(item_premium, st.premium);
         set_check_active(item_clipboard, st.clipboard);
         set_check_active(item_auto_reconnect, st.reconnect);
@@ -1045,6 +1207,11 @@ static gboolean ui_tick(gpointer data) {
     gint64 now_ms = g_get_monotonic_time() / 1000;
     if (now_ms - last_cfg_read_ms > 2000) {
         last_cfg_read_ms = now_ms;
+        if (jd_theme_icons_present() && apply_menu_icons()) {
+            menu_icons_ready = TRUE;
+        } else if (!menu_icons_ready) {
+            menu_icons_ready = apply_menu_icons();
+        }
         gboolean enabled = TRUE;
         gboolean tooltip_enabled = TRUE;
         read_tray_config(&enabled, &tooltip_enabled);
@@ -1222,7 +1389,7 @@ static void build_menu(void) {
     item_speed_limit = add_check_item(menu, "Limite de vitesse", "speedlimit");
     add_separator(menu);
 
-    GtkWidget *settings = add_submenu(menu, "Réglages");
+    GtkWidget *settings = add_submenu(menu, "Réglages", &item_settings);
     item_chunks = add_item(settings, "Connexions par fichier…",
             G_CALLBACK(on_chunks_dialog), NULL);
     item_parallel = add_item(settings, "Téléchargements simultanés…",
@@ -1237,6 +1404,7 @@ static void build_menu(void) {
 
     gtk_widget_show_all(menu);
     app_indicator_set_menu(indicator, GTK_MENU(menu));
+    menu_icons_ready = apply_menu_icons();
 }
 
 static gboolean acquire_lock(void) {
@@ -1271,7 +1439,7 @@ static gboolean on_quit_signal(gpointer data) {
 }
 
 static void usage(const gchar *prog) {
-    g_printerr("Usage: %s --icon PATH --port PORT --java PATH --jar PATH --data-dir DIR\n"
+    g_printerr("Usage: %s --icon PATH --port PORT --java PATH --jar PATH --data-dir DIR [--icons-dir DIR]\n"
                "       %s --prepare-config CFGDIR\n", prog, prog);
 }
 
@@ -1296,6 +1464,9 @@ int main(int argc, char **argv) {
         } else if (g_strcmp0(argv[i], "--data-dir") == 0 && i + 1 < argc) {
             g_free(data_dir);
             data_dir = g_strdup(argv[++i]);
+        } else if (g_strcmp0(argv[i], "--icons-dir") == 0 && i + 1 < argc) {
+            g_free(icons_override_dir);
+            icons_override_dir = g_strdup(argv[++i]);
         } else if (g_strcmp0(argv[i], "--help") == 0 || g_strcmp0(argv[i], "-h") == 0) {
             usage(argv[0]);
             return 0;
@@ -1318,6 +1489,10 @@ int main(int argc, char **argv) {
 
     tray_cfg_path = g_build_filename(data_dir, "cfg",
             "org.jdownloader.gui.jdtrayicon.TrayExtension.json", NULL);
+    if (!theme_images_dir) {
+        theme_images_dir = g_build_filename(data_dir, "themes", "standard",
+                "org", "jdownloader", "images", NULL);
+    }
 
     g_mutex_init(&g_status_lock);
     g_status.online = FALSE;
@@ -1355,6 +1530,8 @@ int main(int argc, char **argv) {
     g_atomic_int_set(&running, 0);
     g_free(last_tooltip_body);
     g_free(tray_cfg_path);
+    g_free(theme_images_dir);
+    g_free(icons_override_dir);
     g_free(lock_path);
     g_free(icon_path);
     g_free(java_bin);

@@ -24,6 +24,7 @@ pacman -Syu --noconfirm \
 	gtk3 \
 	libx11 \
 	libayatana-appindicator \
+	libdbusmenu-gtk3 \
 	jdk-openjdk
 	  
 echo "Installing debloated packages..."
@@ -56,8 +57,8 @@ jar cfm ./AppDir/bin/jd-tray-agent.jar "$TRAY_BUILD/MANIFEST.MF" -C "$TRAY_BUILD
 
 # shellcheck disable=SC2046
 gcc -O2 -Wall -Wextra -Wno-deprecated-declarations -o ./AppDir/bin/jd-tray tray/jd-tray.c \
-	$(pkg-config --cflags ayatana-appindicator3-0.1) \
-	$(pkg-config --libs ayatana-appindicator3-0.1) \
+	$(pkg-config --cflags ayatana-appindicator3-0.1 dbusmenu-gtk3-0.4) \
+	$(pkg-config --libs ayatana-appindicator3-0.1 dbusmenu-gtk3-0.4) \
 	-lX11
 chmod 755 ./AppDir/bin/jd-tray
 

@@ -22,14 +22,21 @@ if [ -x "$HELPER" ]; then
 fi
 
 # Start the StatusNotifierItem/AppIndicator tray helper (single instance).
+# JD_TRAY_ICON selects the tray icon; JD_TRAY_ICONS_DIR can point to a
+# directory containing compatible menu icons (same names as JD's theme PNGs).
 if [ -x "$HELPER" ]; then
-    "$HELPER" \
-        --icon "$APPDIR/.DirIcon" \
-        --port "$PORT" \
-        --java "$JAVA_BIN" \
-        --jar "$JDDIR/JDownloader.jar" \
-        --data-dir "$JDDIR" \
-        >/dev/null 2>&1 &
+    (
+        set -- \
+            --icon "${JD_TRAY_ICON:-$APPDIR/.DirIcon}" \
+            --port "$PORT" \
+            --java "$JAVA_BIN" \
+            --jar "$JDDIR/JDownloader.jar" \
+            --data-dir "$JDDIR"
+        if [ -n "${JD_TRAY_ICONS_DIR:-}" ]; then
+            set -- "$@" --icons-dir "$JD_TRAY_ICONS_DIR"
+        fi
+        exec "$HELPER" "$@"
+    ) >/dev/null 2>&1 &
 fi
 
 if [ -r "$AGENT" ]; then
