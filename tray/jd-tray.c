@@ -66,6 +66,7 @@ static GtkWidget *item_premium = NULL;
 static GtkWidget *item_clipboard = NULL;
 static GtkWidget *item_auto_reconnect = NULL;
 static GtkWidget *item_speed_limit = NULL;
+static GtkWidget *item_silent = NULL;
 static GtkWidget *item_chunks = NULL;
 static GtkWidget *item_parallel = NULL;
 static GtkWidget *item_per_host = NULL;
@@ -76,12 +77,28 @@ static GtkWidget *item_exit = NULL;
 static gboolean updating_ui = FALSE;
 static gboolean menu_icons_ready = FALSE;
 static gboolean ui_pause_state = FALSE;
+static gboolean silent_mode_state = FALSE;
 static gchar *last_tooltip_body = NULL;
 static gint64 last_cfg_read_ms = 0;
+static gint64 last_vis_check_ms = 0;
+static gboolean cached_window_visible = FALSE;
+static int last_icon_variant = -1;
+static gchar *generated_icon_path = NULL;
+
+typedef struct {
+    gboolean enabled;
+    gboolean tooltip_enabled;
+    gboolean grey_icon;
+    gboolean clipboard_indicator;
+    gboolean hide_when_window_visible;
+} TrayConfigValues;
+
+static TrayConfigValues tray_cfg = { TRUE, TRUE, FALSE, FALSE, FALSE };
 
 static gboolean apply_menu_icons(void);
 static gboolean jd_theme_icons_present(void);
 static void build_menu(void);
+static void spawn_jd_command(const gchar *command);
 
 typedef struct {
     gboolean online;
@@ -92,6 +109,8 @@ typedef struct {
     gboolean clipboard;
     gboolean premium;
     gboolean stopafter;
+    gboolean update_available;
+    gboolean silent;
     gint64 speed;
     gint64 limitspeed;
     gint64 download_current;
@@ -101,6 +120,8 @@ typedef struct {
 
 static ApiStatus g_status = {0};
 static GMutex g_status_lock;
+
+static void update_tray_icon(const ApiStatus *st);
 
 /* ------------------------------------------------------------------------- */
 /* Small helpers                                                              */
@@ -744,15 +765,21 @@ static gchar *url_escape(const gchar *s) {
     return g_uri_escape_string(s ? s : "", NULL, FALSE);
 }
 
-static gboolean config_get_raw(const gchar *key, gchar **resp_out, int timeout_ms) {
+static gboolean config_get_raw_iface(const gchar *iface, const gchar *key,
+        gchar **resp_out, int timeout_ms) {
     gchar *ekey = url_escape(key);
     gchar *path = g_strdup_printf(
-            "/config/get?interfaceName=org.jdownloader.settings.GeneralSettings&storage=null&key=%s",
-            ekey);
+            "/config/get?interfaceName=%s&storage=null&key=%s",
+            iface, ekey);
     gboolean ok = http_get_path(path, resp_out, timeout_ms);
     g_free(path);
     g_free(ekey);
     return ok;
+}
+
+static gboolean config_get_raw(const gchar *key, gchar **resp_out, int timeout_ms) {
+    return config_get_raw_iface("org.jdownloader.settings.GeneralSettings",
+            key, resp_out, timeout_ms);
 }
 
 static gint64 config_get_int64(const gchar *key, gint64 def) {
@@ -789,17 +816,23 @@ static gchar *config_get_string(const gchar *key, const gchar *def) {
     return v ? v : (def ? g_strdup(def) : NULL);
 }
 
-static gboolean config_set_value(const gchar *key, const gchar *value) {
+static gboolean config_set_value_iface(const gchar *iface, const gchar *key,
+        const gchar *value) {
     gchar *ekey = url_escape(key);
     gchar *eval = url_escape(value);
     gchar *path = g_strdup_printf(
-            "/config/set?interfaceName=org.jdownloader.settings.GeneralSettings&storage=null&key=%s&value=%s",
-            ekey, eval);
+            "/config/set?interfaceName=%s&storage=null&key=%s&value=%s",
+            iface, ekey, eval);
     gboolean ok = http_get_path(path, NULL, 5000);
     g_free(path);
     g_free(eval);
     g_free(ekey);
     return ok;
+}
+
+static gboolean config_set_value(const gchar *key, const gchar *value) {
+    return config_set_value_iface("org.jdownloader.settings.GeneralSettings",
+            key, value);
 }
 
 static gboolean config_set_int(const gchar *key, gint64 value) {
@@ -809,8 +842,77 @@ static gboolean config_set_int(const gchar *key, gint64 value) {
     return ok;
 }
 
+static gboolean config_get_bool_iface(const gchar *iface, const gchar *key, gboolean def) {
+    gchar *resp = NULL;
+    gboolean v = def;
+    if (config_get_raw_iface(iface, key, &resp, 2000)) {
+        v = json_get_bool(resp, "data", def);
+    }
+    g_free(resp);
+    return v;
+}
+
 static gboolean config_set_bool(const gchar *key, gboolean value) {
     return config_set_value(key, value ? "true" : "false");
+}
+
+static gboolean prompt_tray_password(void) {
+    const gchar *iface = "org.jdownloader.settings.GraphicalUserInterfaceSettings";
+    if (!config_get_bool_iface(iface, "passwordprotectionenabled", FALSE)) {
+        return TRUE;
+    }
+    gchar *resp = NULL;
+    gchar *password = NULL;
+    if (config_get_raw_iface(iface, "password", &resp, 2000)) {
+        password = json_get_string_dup(resp, "data", NULL);
+    }
+    g_free(resp);
+    if (!password || !*password) {
+        g_free(password);
+        return TRUE;
+    }
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+            tr(TR_PASSWORD_TITLE), NULL,
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            tr(TR_CANCEL), GTK_RESPONSE_CANCEL, tr(TR_OK), GTK_RESPONSE_OK, NULL);
+    GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    GtkWidget *label = gtk_label_new(tr(TR_PASSWORD_LABEL));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
+    gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 4);
+    gtk_widget_show_all(dialog);
+    gboolean ok = FALSE;
+    for (;;) {
+        if (gtk_dialog_run(GTK_DIALOG(dialog)) != GTK_RESPONSE_OK) {
+            break;
+        }
+        if (g_strcmp0(gtk_entry_get_text(GTK_ENTRY(entry)), password) == 0) {
+            ok = TRUE;
+            break;
+        }
+        GtkWidget *msg = gtk_message_dialog_new(GTK_WINDOW(dialog),
+                GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+                GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+                "%s", tr(TR_PASSWORD_WRONG));
+        gtk_dialog_run(GTK_DIALOG(msg));
+        gtk_widget_destroy(msg);
+        gtk_entry_set_text(GTK_ENTRY(entry), "");
+        gtk_widget_grab_focus(entry);
+    }
+    gtk_widget_destroy(dialog);
+    g_free(password);
+    return ok;
+}
+
+static void show_jd_window(void) {
+    if (prompt_tray_password()) {
+        spawn_jd_command("--focus");
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -880,10 +982,29 @@ static gpointer open_folder_thread(gpointer user_data) {
         g_free(folder);
         folder = g_build_filename(g_get_home_dir(), "Downloads", NULL);
     }
-    gchar *uri = g_filename_to_uri(folder, NULL, NULL);
+    /* Like JDownloader's OpenDefaultDownloadFolderAction: if the configured
+     * folder does not exist, open the nearest existing parent. Never create
+     * any directory. */
+    gchar *existing = g_strdup(folder);
+    while (existing && *existing) {
+        if (g_file_test(existing, G_FILE_TEST_IS_DIR)) {
+            break;
+        }
+        gchar *parent = g_path_get_dirname(existing);
+        if (g_strcmp0(parent, existing) == 0) {
+            g_free(parent);
+            g_free(existing);
+            existing = NULL;
+            break;
+        }
+        g_free(existing);
+        existing = parent;
+    }
+    gchar *uri = existing ? g_filename_to_uri(existing, NULL, NULL) : NULL;
     if (uri) {
         g_idle_add(open_uri_idle, uri);
     }
+    g_free(existing);
     g_free(folder);
     return NULL;
 }
@@ -909,7 +1030,11 @@ static void on_pause_downloads(GtkMenuItem *item, gpointer data) {
 static void on_update(GtkMenuItem *item, gpointer data) {
     (void)item;
     (void)data;
-    queue_api_action("/toolbar/triggerUpdate");
+    gboolean pending = FALSE;
+    g_mutex_lock(&g_status_lock);
+    pending = g_status.update_available;
+    g_mutex_unlock(&g_status_lock);
+    queue_api_action(pending ? "/update/restartAndUpdate" : "/toolbar/triggerUpdate");
 }
 
 static void on_reconnect(GtkMenuItem *item, gpointer data) {
@@ -941,13 +1066,22 @@ static void on_toggle(GtkCheckMenuItem *item, gpointer data) {
         queue_api_action("/toolbar/toggleAutomaticReconnect");
     } else if (g_strcmp0(which, "speedlimit") == 0) {
         queue_api_action("/toolbar/toggleDownloadSpeedLimit");
+    } else if (g_strcmp0(which, "silent") == 0) {
+        gboolean active = gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(item));
+        silent_mode_state = active;
+        gchar *path = g_strdup_printf(
+                "/config/set?interfaceName=org.jdownloader.settings.SilentModeSettings"
+                "&storage=null&key=manualenabled&value=%s",
+                active ? "true" : "false");
+        queue_api_action(path);
+        g_free(path);
     }
 }
 
 static void on_show_window(GtkMenuItem *item, gpointer data) {
     (void)item;
     (void)data;
-    spawn_jd_command("--focus");
+    show_jd_window();
 }
 
 static void on_hide_window(GtkMenuItem *item, gpointer data) {
@@ -1145,6 +1279,7 @@ static gboolean apply_menu_icons(void) {
     ok = set_item_icon(item_clipboard, "clipboard.png", "edit-paste-symbolic") && ok;
     ok = set_item_icon(item_auto_reconnect, "auto-reconnect.png", "view-refresh-symbolic") && ok;
     ok = set_item_icon(item_speed_limit, "speed.png", "preferences-system-time-symbolic") && ok;
+    ok = set_item_icon(item_silent, "silentmode.png", "notifications-disabled-symbolic") && ok;
     ok = set_item_icon(item_settings, "settings.png", "preferences-system-symbolic") && ok;
     ok = set_item_icon(item_chunks, "chunks.png", "network-transmit-receive-symbolic") && ok;
     ok = set_item_icon(item_parallel, "paralell.png", "view-grid-symbolic") && ok;
@@ -1383,10 +1518,10 @@ static void on_indicator_activate(AppIndicator *ind, gint x, gint y, gpointer da
         if (jd_window_visible()) {
             spawn_jd_command("--minimize");
         } else {
-            spawn_jd_command("--focus");
+            show_jd_window();
         }
     } else {
-        spawn_jd_command("--focus");
+        show_jd_window();
     }
 }
 
@@ -1394,9 +1529,12 @@ static void on_indicator_activate(AppIndicator *ind, gint x, gint y, gpointer da
 /* Configuration TrayExtension (lecture seule)                                */
 /* ------------------------------------------------------------------------- */
 
-static void read_tray_config(gboolean *enabled, gboolean *tooltip_enabled) {
-    *enabled = TRUE;
-    *tooltip_enabled = TRUE;
+static void read_tray_config(TrayConfigValues *cfg) {
+    cfg->enabled = TRUE;
+    cfg->tooltip_enabled = TRUE;
+    cfg->grey_icon = FALSE;
+    cfg->clipboard_indicator = FALSE;
+    cfg->hide_when_window_visible = FALSE;
     if (!tray_cfg_path) {
         return;
     }
@@ -1404,9 +1542,160 @@ static void read_tray_config(gboolean *enabled, gboolean *tooltip_enabled) {
     if (!contents) {
         return;
     }
-    *enabled = json_get_bool(contents, "enabled", TRUE);
-    *tooltip_enabled = json_get_bool(contents, "tooltipenabled", TRUE);
+    cfg->enabled = json_get_bool(contents, "enabled", TRUE);
+    cfg->tooltip_enabled = json_get_bool(contents, "tooltipenabled", TRUE);
+    cfg->grey_icon = json_get_bool(contents, "greyiconenabled", FALSE);
+    cfg->clipboard_indicator = json_get_bool(contents, "trayiconclipboardindicatorenabled", FALSE);
+    cfg->hide_when_window_visible = json_get_bool(contents,
+            "trayonlyvisibleifwindowishiddenenabled", FALSE);
     g_free(contents);
+}
+
+static GdkPixbuf *pixbuf_to_grey(GdkPixbuf *src) {
+    if (!src) {
+        return NULL;
+    }
+    int w = gdk_pixbuf_get_width(src);
+    int h = gdk_pixbuf_get_height(src);
+    gboolean alpha = gdk_pixbuf_get_has_alpha(src);
+    GdkPixbuf *dst = gdk_pixbuf_new(GDK_COLORSPACE_RGB, alpha, 8, w, h);
+    if (!dst) {
+        return NULL;
+    }
+    int ss = gdk_pixbuf_get_rowstride(src);
+    int ds = gdk_pixbuf_get_rowstride(dst);
+    int sc = gdk_pixbuf_get_n_channels(src);
+    int dc = gdk_pixbuf_get_n_channels(dst);
+    const guchar *sp = gdk_pixbuf_get_pixels(src);
+    guchar *dp = gdk_pixbuf_get_pixels(dst);
+    for (int y = 0; y < h; y++) {
+        const guchar *sr = sp + (gsize)y * (gsize)ss;
+        guchar *dr = dp + (gsize)y * (gsize)ds;
+        for (int x = 0; x < w; x++) {
+            guchar r = sr[(gsize)x * (gsize)sc];
+            guchar g = sr[(gsize)x * (gsize)sc + 1];
+            guchar b = sr[(gsize)x * (gsize)sc + 2];
+            guchar l = (guchar)((r * 299 + g * 587 + b * 114) / 1000);
+            dr[(gsize)x * (gsize)dc] = l;
+            dr[(gsize)x * (gsize)dc + 1] = l;
+            dr[(gsize)x * (gsize)dc + 2] = l;
+            if (alpha && dc > 3) {
+                dr[(gsize)x * (gsize)dc + 3] = sr[(gsize)x * (gsize)sc + 3];
+            }
+        }
+    }
+    return dst;
+}
+
+static GdkPixbuf *pixbuf_add_clipboard_badge(GdkPixbuf *base) {
+    if (!base) {
+        return NULL;
+    }
+    GdkPixbuf *badge = NULL;
+    if (theme_images_dir) {
+        gchar *path = g_build_filename(theme_images_dir, "clipboard.png", NULL);
+        badge = gdk_pixbuf_new_from_file(path, NULL);
+        g_free(path);
+    }
+    if (!badge) {
+        return NULL;
+    }
+    int bw = gdk_pixbuf_get_width(base);
+    int bh = gdk_pixbuf_get_height(base);
+    int size = bw / 2;
+    if (size < 12) {
+        size = 12;
+    }
+    GdkPixbuf *small = gdk_pixbuf_scale_simple(badge, size, size, GDK_INTERP_BILINEAR);
+    g_object_unref(badge);
+    if (!small) {
+        return NULL;
+    }
+    GdkPixbuf *out = gdk_pixbuf_copy(base);
+    if (!out) {
+        g_object_unref(small);
+        return NULL;
+    }
+    int x = bw - size;
+    int y = bh - size;
+    gdk_pixbuf_composite(small, out, x, y, size, size, x, y, 1.0, 1.0,
+            GDK_INTERP_BILINEAR, 255);
+    g_object_unref(small);
+    return out;
+}
+
+static void update_tray_icon(const ApiStatus *st) {
+    if (!indicator) {
+        return;
+    }
+    int variant = 0;
+    if (tray_cfg.grey_icon) {
+        variant |= 1;
+    }
+    if (tray_cfg.clipboard_indicator && st && st->online && !st->clipboard) {
+        variant |= 2;
+    }
+    if (variant == last_icon_variant) {
+        return;
+    }
+    if (variant == 0) {
+        app_indicator_set_icon_full(indicator, icon_path, "JDownloader 2");
+        last_icon_variant = 0;
+        return;
+    }
+    GdkPixbuf *base = gdk_pixbuf_new_from_file(icon_path, NULL);
+    if (!base) {
+        return;
+    }
+    GdkPixbuf *current = base;
+    if (variant & 1) {
+        GdkPixbuf *grey = pixbuf_to_grey(current);
+        if (grey) {
+            if (current != base) {
+                g_object_unref(current);
+            }
+            current = grey;
+        }
+    }
+    if (variant & 2) {
+        GdkPixbuf *badged = pixbuf_add_clipboard_badge(current);
+        if (badged) {
+            if (current != base) {
+                g_object_unref(current);
+            }
+            current = badged;
+        }
+    }
+    if (current == base) {
+        g_object_unref(base);
+        return;
+    }
+    if (generated_icon_path) {
+        g_unlink(generated_icon_path);
+        g_free(generated_icon_path);
+    }
+    generated_icon_path = g_build_filename(g_get_tmp_dir(),
+            "jd-tray-icon-XXXXXX.png", NULL);
+    gchar *tmpl = g_strdup(generated_icon_path);
+    g_free(generated_icon_path);
+    generated_icon_path = NULL;
+    int fd = g_mkstemp(tmpl);
+    if (fd >= 0) {
+        close(fd);
+        if (gdk_pixbuf_save(current, tmpl, "png", NULL, NULL)) {
+            generated_icon_path = tmpl;
+            app_indicator_set_icon_full(indicator, generated_icon_path, "JDownloader 2");
+            last_icon_variant = variant;
+        } else {
+            g_free(tmpl);
+        }
+    } else {
+        g_free(tmpl);
+    }
+    g_object_unref(current);
+    if (base != current) {
+        g_object_unref(base);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1514,6 +1803,12 @@ static gboolean ui_tick(gpointer data) {
         set_check_active(item_clipboard, st.clipboard);
         set_check_active(item_auto_reconnect, st.reconnect);
         set_check_active(item_speed_limit, st.limit);
+        set_check_active(item_silent, st.silent);
+        silent_mode_state = st.silent;
+        if (item_update) {
+            gtk_menu_item_set_label(GTK_MENU_ITEM(item_update),
+                    st.update_available ? tr(TR_UPDATE_INSTALL) : tr(TR_UPDATE));
+        }
         if (item_speed_limit) {
             gchar ls[64];
             format_size(st.limit ? st.limitspeed : 0, ls, sizeof(ls));
@@ -1528,6 +1823,7 @@ static gboolean ui_tick(gpointer data) {
         set_item_visible(item_stop, FALSE);
         set_item_visible(item_pause, FALSE);
     }
+    update_tray_icon(&st);
 
     gint64 now_ms = g_get_monotonic_time() / 1000;
     if (now_ms - last_cfg_read_ms > 2000) {
@@ -1540,14 +1836,22 @@ static gboolean ui_tick(gpointer data) {
         } else if (!menu_icons_ready) {
             menu_icons_ready = apply_menu_icons();
         }
-        gboolean enabled = TRUE;
-        gboolean tooltip_enabled = TRUE;
-        read_tray_config(&enabled, &tooltip_enabled);
+        read_tray_config(&tray_cfg);
+        gboolean visible = tray_cfg.enabled;
+        if (visible && tray_cfg.hide_when_window_visible) {
+            if (now_ms - last_vis_check_ms > 1000) {
+                last_vis_check_ms = now_ms;
+                cached_window_visible = jd_window_visible();
+            }
+            if (cached_window_visible) {
+                visible = FALSE;
+            }
+        }
         if (indicator) {
             app_indicator_set_status(indicator,
-                    enabled ? APP_INDICATOR_STATUS_ACTIVE : APP_INDICATOR_STATUS_PASSIVE);
+                    visible ? APP_INDICATOR_STATUS_ACTIVE : APP_INDICATOR_STATUS_PASSIVE);
         }
-        gchar *tooltip_body = (tooltip_enabled && enabled) ? g_strdup(status_text) : g_strdup("");
+        gchar *tooltip_body = (tray_cfg.tooltip_enabled && visible) ? g_strdup(status_text) : g_strdup("");
         if (!last_tooltip_body || g_strcmp0(last_tooltip_body, tooltip_body) != 0) {
             g_free(last_tooltip_body);
             last_tooltip_body = tooltip_body;
@@ -1559,10 +1863,7 @@ static gboolean ui_tick(gpointer data) {
             g_free(tooltip_body);
         }
     } else if (indicator && (!last_tooltip_body || g_strcmp0(last_tooltip_body, status_text) != 0)) {
-        gboolean enabled = TRUE;
-        gboolean tooltip_enabled = TRUE;
-        read_tray_config(&enabled, &tooltip_enabled);
-        if (tooltip_enabled && enabled) {
+        if (tray_cfg.tooltip_enabled && tray_cfg.enabled) {
             g_free(last_tooltip_body);
             last_tooltip_body = g_strdup(status_text);
             app_indicator_set_tooltip_title(indicator, "JDownloader 2");
@@ -1622,6 +1923,20 @@ static gboolean poll_status(ApiStatus *out) {
     s.limitspeed = json_get_int64(resp, "limitspeed", 0);
     s.download_current = json_get_int64(resp, "download_current", 0);
     s.download_complete = json_get_int64(resp, "download_complete", 0);
+    gchar *uresp = NULL;
+    if (http_get_path("/update/isUpdateAvailable", &uresp, 1500)) {
+        s.update_available = json_get_bool(uresp, "data", FALSE);
+        if (!s.update_available) {
+            s.update_available = json_get_bool(uresp, "updateAvailable", FALSE);
+        }
+    }
+    g_free(uresp);
+    gchar *sresp = NULL;
+    if (http_get_path("/config/get?interfaceName=org.jdownloader.settings.SilentModeSettings"
+            "&storage=null&key=manualenabled", &sresp, 1500)) {
+        s.silent = json_get_bool(sresp, "data", FALSE);
+    }
+    g_free(sresp);
     g_free(resp);
     *out = s;
     return TRUE;
@@ -1715,6 +2030,7 @@ static void build_menu(void) {
     item_clipboard = add_check_item(menu, tr(TR_CLIPBOARD), "clipboard");
     item_auto_reconnect = add_check_item(menu, tr(TR_AUTO_RECONNECT), "reconnect");
     item_speed_limit = add_check_item(menu, tr(TR_SPEED_LIMIT), "speedlimit");
+    item_silent = add_check_item(menu, tr(TR_SILENT), "silent");
     add_separator(menu);
 
     GtkWidget *settings = add_submenu(menu, tr(TR_SETTINGS), &item_settings);
@@ -1857,6 +2173,10 @@ int main(int argc, char **argv) {
     g_main_loop_run(main_loop);
 
     g_atomic_int_set(&running, 0);
+    if (generated_icon_path) {
+        g_unlink(generated_icon_path);
+        g_free(generated_icon_path);
+    }
     g_free(last_tooltip_body);
     g_free(tray_cfg_path);
     g_free(theme_images_dir);

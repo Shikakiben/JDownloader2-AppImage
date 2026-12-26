@@ -138,7 +138,7 @@ public final class JdTrayAgent {
             // Single click is supported: jd-tray implements it on the SNI
             // Activate event (double-click on GNOME, single-click on hosts
             // that send Activate directly).
-            boolean[] disabled = { false, true, false, false, false, true, true, true };
+            boolean[] disabled = { false, true, false, false, false, false, false, false };
             String tip = "Option non applicable avec la barre de notification AppIndicator";
             for (int i = 0; i < pairs.size() && i < disabled.length; i++) {
                 if (!disabled[i]) {

@@ -13,7 +13,17 @@
 
 ---
 
+### Linux system tray (hack)
 
+JDownloader's built-in tray icon (Java AWT/XEmbed) does not work reliably on modern Linux desktops, especially GNOME Wayland. To work around this, this AppImage:
+
+* starts `jd-tray`, a small GTK3 StatusNotifierItem/AppIndicator helper that provides a working tray icon and menu;
+* loads `jd-tray-agent.jar` through `-javaagent` to block JD's legacy AWT tray icon while keeping its tray logic (`TrayExtension`) active, so close/minimize-to-tray, start minimized and the tray options in JD's settings still work;
+* enables JD's local (localhost-only) API so the helper can control downloads, and reads JD's language setting for the tray labels.
+
+The helper and agent are built from the [`tray/`](tray/) sources; JD's and the tray's settings (language, single-click toggle, tooltip, etc.) stay in JDownloader's own settings.
+
+---
 
 AppImage made using [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages/blob/main/useful-tools/quick-sharun.sh), which makes it extremely easy to turn any binary into a portable package without using containers or similar tricks.
 
@@ -33,14 +43,6 @@ or:
 
 * [AM-GUI](https://github.com/Shikakiben/AM-GUI)  simply search "jdownloader2" and install it
 
-More at: [AnyLinux-AppImages](https://pkgforge-dev.github.io/Anylinux-AppImages/)
-
-
-<details>
-  <summary><b><i>raison d'être</i></b></summary>
-    <img src="https://github.com/user-attachments/assets/d40067a6-37d2-4784-927c-2c7f7cc6104b" alt="Inspiration Image">
-  </a>
-</details>
 
 ---
 More at: [AnyLinux-AppImages](https://pkgforge-dev.github.io/Anylinux-AppImages/)
