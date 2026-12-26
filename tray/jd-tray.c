@@ -99,6 +99,7 @@ static gboolean apply_menu_icons(void);
 static gboolean jd_theme_icons_present(void);
 static void build_menu(void);
 static void spawn_jd_command(const gchar *command);
+static gboolean jd_window_visible(void);
 
 typedef struct {
     gboolean online;
@@ -599,21 +600,6 @@ static int prepare_config(const gchar *cfg_dir) {
     g_string_free(final, TRUE);
     g_free(json);
     g_free(cfg_path);
-
-    // The native minimize-to-tray path is broken on Linux (the window cannot
-    // be restored). Force the minimise action to the taskbar; the
-    // corresponding setting is greyed out in JDownloader's settings panel.
-    gchar *tray_cfg = g_build_filename(cfg_dir, "org.jdownloader.gui.jdtrayicon.TrayExtension.json", NULL);
-    gchar *tray_json = read_file_alloc(tray_cfg, NULL);
-    if (tray_json && strstr(tray_json, "\"onminimizeaction\"")) {
-        gchar *updated = json_set_literal_flat(tray_json, "onminimizeaction", "\"TO_TASKBAR\"");
-        if (updated) {
-            g_file_set_contents(tray_cfg, updated, -1, NULL);
-            g_free(updated);
-        }
-    }
-    g_free(tray_json);
-    g_free(tray_cfg);
     return 0;
 }
 
@@ -909,9 +895,146 @@ static gboolean prompt_tray_password(void) {
     return ok;
 }
 
+static Window find_window_pid_here(Display *dpy, Window win, Atom atom_wm_pid, long jd_pid) {
+    Atom type;
+    int format;
+    unsigned long n;
+    unsigned long after;
+    unsigned char *prop = NULL;
+    long win_pid = -1;
+    if (XGetWindowProperty(dpy, win, atom_wm_pid, 0, 1, False, XA_CARDINAL,
+            &type, &format, &n, &after, &prop) == Success && prop) {
+        if (n >= 1 && format == 32) {
+            win_pid = (long)*(unsigned long *)prop;
+        }
+        XFree(prop);
+    }
+    return win_pid == jd_pid ? win : None;
+}
+
+static Window find_window_pid_tree(Display *dpy, Window win, Atom atom_wm_pid, long jd_pid, int depth) {
+    Window found = find_window_pid_here(dpy, win, atom_wm_pid, jd_pid);
+    if (found != None || depth <= 0) {
+        return found;
+    }
+    Window root_ret;
+    Window parent_ret;
+    Window *children = NULL;
+    unsigned int nchildren = 0;
+    if (XQueryTree(dpy, win, &root_ret, &parent_ret, &children, &nchildren)) {
+        for (unsigned int i = 0; i < nchildren && found == None; i++) {
+            found = find_window_pid_tree(dpy, children[i], atom_wm_pid, jd_pid, depth - 1);
+        }
+        if (children) {
+            XFree(children);
+        }
+    }
+    return found;
+}
+
+static Window find_jd_window(Display *dpy, Window root, long jd_pid) {
+    Window found = None;
+    Atom atom_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", True);
+    Atom atom_wm_pid = XInternAtom(dpy, "_NET_WM_PID", True);
+    if (atom_wm_pid == None) {
+        return None;
+    }
+    if (atom_client_list != None) {
+        Atom actual_type;
+        int actual_format;
+        unsigned long nitems;
+        unsigned long bytes_after;
+        unsigned char *data = NULL;
+        if (XGetWindowProperty(dpy, root, atom_client_list, 0, 4096, False, XA_WINDOW,
+                &actual_type, &actual_format, &nitems, &bytes_after, &data) == Success && data) {
+            Window *windows = (Window *)data;
+            for (unsigned long i = 0; i < nitems && found == None; i++) {
+                found = find_window_pid_here(dpy, windows[i], atom_wm_pid, jd_pid);
+            }
+            XFree(data);
+        }
+    }
+    if (found == None) {
+        /* Withdrawn windows are removed from _NET_CLIENT_LIST; scan the tree. */
+        found = find_window_pid_tree(dpy, root, atom_wm_pid, jd_pid, 2);
+    }
+    return found;
+}
+
+/* EWMH restore used when JDownloader's own --focus does not map the frame
+ * back (the frame stays Withdrawn/Iconic after OnMinimizeAction=TO_TRAY). */
+static void x11_restore_jd_window(void) {
+    if (!data_dir) {
+        return;
+    }
+    gchar *pid_path = g_build_filename(data_dir, "JDownloader.pid", NULL);
+    gchar *contents = read_file_alloc(pid_path, NULL);
+    g_free(pid_path);
+    if (!contents) {
+        return;
+    }
+    gchar *end = NULL;
+    long jd_pid = strtol(contents, &end, 10);
+    gboolean valid_pid = end != contents && jd_pid > 1;
+    g_free(contents);
+    if (!valid_pid) {
+        return;
+    }
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) {
+        return;
+    }
+    Window root = DefaultRootWindow(dpy);
+    Window win = find_jd_window(dpy, root, jd_pid);
+    if (win != None) {
+        XWindowAttributes attr;
+        if (XGetWindowAttributes(dpy, win, &attr)) {
+            if (attr.map_state != IsViewable) {
+                XMapRaised(dpy, win);
+            }
+        }
+        XEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.xclient.type = ClientMessage;
+        ev.xclient.window = win;
+        ev.xclient.message_type = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+        ev.xclient.format = 32;
+        ev.xclient.data.l[0] = 2; /* pager / source indication */
+        ev.xclient.data.l[1] = CurrentTime;
+        ev.xclient.data.l[2] = 0;
+        XSendEvent(dpy, root, False,
+                SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+        Atom atom_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+        Atom atom_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", False);
+        if (atom_state != None && atom_hidden != None) {
+            memset(&ev, 0, sizeof(ev));
+            ev.xclient.type = ClientMessage;
+            ev.xclient.window = win;
+            ev.xclient.message_type = atom_state;
+            ev.xclient.format = 32;
+            ev.xclient.data.l[0] = 0; /* _NET_WM_STATE_REMOVE */
+            ev.xclient.data.l[1] = atom_hidden;
+            ev.xclient.data.l[2] = 0;
+            XSendEvent(dpy, root, False,
+                    SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+        }
+        XFlush(dpy);
+    }
+    XCloseDisplay(dpy);
+}
+
+static gboolean focus_fallback_tick(gpointer data) {
+    (void)data;
+    if (!jd_window_visible()) {
+        x11_restore_jd_window();
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void show_jd_window(void) {
     if (prompt_tray_password()) {
         spawn_jd_command("--focus");
+        g_timeout_add(1500, focus_fallback_tick, NULL);
     }
 }
 
