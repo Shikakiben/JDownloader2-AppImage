@@ -17,11 +17,17 @@
 
 JDownloader's built-in tray icon (Java AWT/XEmbed) does not work reliably on modern Linux desktops, especially GNOME Wayland. To work around this, this AppImage:
 
-* starts `jd-tray`, a small GTK3 StatusNotifierItem/AppIndicator helper that provides a working tray icon and menu;
-* loads `jd-tray-agent.jar` through `-javaagent` to block JD's legacy AWT tray icon while keeping its tray logic (`TrayExtension`) active, so close/minimize-to-tray, start minimized and the tray options in JD's settings still work;
+* starts `jd-tray`, a small GTK3 StatusNotifierItem/AppIndicator helper that provides a working tray icon and menu (localized labels, JD theme menu icons, window toggle, download controls, clipboard/premium/reconnect/speed options, password and silent mode);
+* loads `jd-tray-agent.jar` through `-javaagent` to block JD's legacy AWT tray icon while keeping its tray logic (`TrayExtension`) active, so close-to-tray, start minimized and the tray options in JD's settings still work;
 * enables JD's local (localhost-only) API so the helper can control downloads, and reads JD's language setting for the tray labels.
 
-The helper and agent are built from the [`tray/`](tray/) sources; JD's and the tray's settings (language, single-click toggle, tooltip, etc.) stay in JDownloader's own settings.
+Notes:
+* On GNOME, the AppIndicator extension (`appindicatorsupport@rgcjonas.gmail.com`) is required.
+* GNOME reserves left-click for the menu; the JD "single click toggles window" option is therefore triggered by double-click on GNOME (single click on panels that send `Activate`).
+* Minimize-to-tray from the window's minimize button is disabled on Linux (JD's option is greyed out and forced to taskbar).
+* The tray icon and menu icons can be overridden with `JD_TRAY_ICON` and `JD_TRAY_ICONS_DIR`.
+
+The helper and agent are built from the [`tray/`](tray/) sources; JD's tray settings stay in JDownloader's own settings.
 
 ---
 
